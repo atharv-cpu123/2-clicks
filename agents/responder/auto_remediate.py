@@ -1,6 +1,6 @@
 """Automatically replace medium-only findings in the local PKI sandbox.
 
-This tool is intentionally limited to certificates under sandbox/certificates.
+This tool is intentionally limited to certificates stored in the project tree.
 It keeps a timestamped copy of the old certificate before replacing it.
 """
 
@@ -19,14 +19,16 @@ from cryptography.x509.oid import NameOID
 
 
 ROOT = Path(__file__).resolve().parents[2]
-CERT_ROOT = (ROOT / "sandbox" / "certificates").resolve()
+CERT_ROOTS = tuple(
+    (ROOT / category).resolve()
+    for category in ("valid", "expired", "expiring-soon", "self-signed", "weak")
+) + ((ROOT / "sandbox" / "certificates" / "remediation-tests").resolve(),)
 SCAN_REPORT = ROOT / "agents/scanner/reports/scan_report.json"
 RISK_REPORT = ROOT / "agents/risk-analyst/reports/risk_report.json"
 REPORTS = ROOT / "agents/responder/reports"
 PLAN_FILE = REPORTS / "remediation_plan.json"
 AUDIT = REPORTS / "audit_log.jsonl"
 NOTIFICATIONS = REPORTS / "operator_notifications.jsonl"
-CA_CONTAINER = "pki-local-ca"
 CA_URL = "https://localhost:9000"
 CA_ROOT = "/home/step/certs/root_ca.crt"
 CA_PASSWORD = "/home/step/secrets/password"
@@ -78,8 +80,8 @@ def cert_sans(cert):
 def issue_and_replace(item, event="AUTO_MEDIUM_REMEDIATION_COMPLETED", notify_completion=True):
     relative = Path(item["path"])
     source = (ROOT / relative).resolve()
-    if not source.is_relative_to(CERT_ROOT) or not source.is_file():
-        raise ValueError("Certificate is missing or outside sandbox/certificates")
+    if not any(source.is_relative_to(root) for root in CERT_ROOTS) or not source.is_file():
+        raise ValueError("Certificate is missing or outside the project certificate profiles")
     if source.suffix.lower() != ".crt":
         raise ValueError("Only .crt certificates are supported")
 
@@ -93,21 +95,21 @@ def issue_and_replace(item, event="AUTO_MEDIUM_REMEDIATION_COMPLETED", notify_co
         raise ValueError("No DNS/IP name can be safely copied to replacement")
 
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    backup = ROOT / "sandbox" / "auto-remediation-backups" / relative.parent.relative_to("sandbox/certificates") / f"{source.stem}-{stamp}.crt"
+    backup = ROOT / "auto-remediation-backups" / relative.parent / f"{source.stem}-{stamp}.crt"
     key_path = source.with_suffix(".key")
     key_backup = backup.with_suffix(".key")
     staging_cert = source.with_name(f".{source.stem}.auto-{stamp}.crt")
     staging_key = source.with_name(f".{source.stem}.auto-{stamp}.key")
-    container_dir = "/certificates/" + relative.parent.as_posix().removeprefix("sandbox/certificates/")
+    container_dir = "/certificates/" + relative.parent.as_posix()
     args = [
-        "docker", "exec", CA_CONTAINER, "step", "ca", "certificate",
+        "docker", "compose", "exec", "-T", "step-ca", "step", "ca", "certificate",
         subject, f"{container_dir}/{staging_cert.name}", f"{container_dir}/{staging_key.name}",
         "--kty=RSA", "--size=2048", "--not-after=192h",
         "--provisioner=admin@pki.local", f"--provisioner-password-file={CA_PASSWORD}",
         f"--ca-url={CA_URL}", f"--root={CA_ROOT}",
     ]
     args.extend(f"--san={name}" for name in sans)
-    result = subprocess.run(args, capture_output=True, text=True, check=False)
+    result = subprocess.run(args, capture_output=True, text=True, check=False, cwd=ROOT)
     if result.returncode:
         raise RuntimeError((result.stderr or result.stdout or "Step CA issuance failed")[-1200:])
 
@@ -121,9 +123,9 @@ def issue_and_replace(item, event="AUTO_MEDIUM_REMEDIATION_COMPLETED", notify_co
         if private_key.public_key().public_numbers() != replacement.public_key().public_numbers():
             raise ValueError("Replacement certificate and private key do not match")
         verify = subprocess.run(
-            ["docker", "exec", CA_CONTAINER, "step", "certificate", "verify",
+            ["docker", "compose", "exec", "-T", "step-ca", "step", "certificate", "verify",
              f"{container_dir}/{staging_cert.name}", "--roots", CA_ROOT],
-            capture_output=True, text=True, check=False,
+            capture_output=True, text=True, check=False, cwd=ROOT,
         )
         if verify.returncode:
             raise RuntimeError((verify.stderr or verify.stdout or "Chain verification failed")[-1200:])

@@ -31,6 +31,10 @@ PLAN_FILE = REPORTS / "remediation_plan.json"
 AUDIT_FILE = REPORTS / "audit_log.jsonl"
 NOTICE_FILE = REPORTS / "operator_notifications.jsonl"
 LOG_FILE = ROOT / "backend" / "logs" / "api.log"
+CERTIFICATE_ROOTS = tuple(
+    (ROOT / category).resolve()
+    for category in ("valid", "expired", "expiring-soon", "self-signed", "weak")
+)
 
 LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
 logging.basicConfig(
@@ -68,6 +72,39 @@ class ApprovalRequest(BaseModel):
 
 class ExplainRequest(BaseModel):
     certificate: str = Field(min_length=1, max_length=255)
+
+
+class DeleteCertificateRequest(BaseModel):
+    certificate: str = Field(min_length=1, max_length=255)
+    path: str = Field(min_length=1, max_length=1024)
+
+
+def scanner_explanation(certificate_name: str, findings: list[dict]) -> dict:
+    """Return a local explanation based only on the scanner's recorded findings."""
+    if findings:
+        lines = [f"{certificate_name} was flagged for {len(findings)} issue(s):"]
+        for finding in findings:
+            lines.append(
+                f"\n• {finding.get('severity', 'UNRATED')}: "
+                f"{finding.get('title', finding.get('code', 'Scanner finding'))}"
+                f"\n  Why: {finding.get('description', 'The scanner rule matched this certificate.')}"
+                f"\n  Evidence: {finding.get('evidence', 'See the latest scan report.')}"
+                f"\n  Suggested next step: {finding.get('recommendation', 'Review this certificate before taking action.')}"
+            )
+        explanation = "\n".join(lines)
+    else:
+        explanation = (
+            f"The latest scan did not flag {certificate_name}; it has no recorded "
+            "scanner findings. This scan does not verify certificate-chain trust, "
+            "revocation, or deployment."
+        )
+    return {
+        "certificate": certificate_name,
+        "explanation": explanation,
+        "provider": "scanner",
+        "model": None,
+        "source": "scanner-fallback",
+    }
 
 
 def load_json(path: Path, default):
@@ -194,6 +231,91 @@ def certificates():
     return dashboard_data()["scan"].get("certificates", [])
 
 
+@app.post("/api/certificates/delete")
+def delete_certificate(request: DeleteCertificateRequest):
+    scan = load_json(SCAN_FILE, {"certificates": []})
+    matches = [
+        item for item in scan.get("certificates", [])
+        if item.get("certificate") == request.certificate
+        and item.get("path") == request.path
+    ]
+    if len(matches) != 1:
+        raise HTTPException(status_code=404, detail="Certificate is not in the latest scan. Refresh the inventory and try again.")
+
+    if "\x00" in request.path:
+        raise HTTPException(status_code=400, detail="Invalid certificate path.")
+    relative_path = Path(request.path.replace("\\", "/"))
+    if relative_path.is_absolute() or ".." in relative_path.parts or relative_path.suffix.lower() != ".crt":
+        raise HTTPException(status_code=400, detail="Only a certificate in the scanned profile folders can be deleted.")
+    certificate_path = (ROOT / relative_path).resolve()
+    if not any(certificate_path.is_relative_to(root) for root in CERTIFICATE_ROOTS):
+        raise HTTPException(status_code=400, detail="Certificate path is outside the allowed profile folders.")
+    if certificate_path.name != request.certificate or not certificate_path.is_file():
+        raise HTTPException(status_code=404, detail="Certificate file was not found. Refresh the inventory and try again.")
+
+    private_key_path = certificate_path.with_suffix(".key")
+    private_key_present = private_key_path.is_file()
+    try:
+        certificate_path.unlink()
+    except OSError as error:
+        logger.exception("Could not delete certificate %s", request.path)
+        raise HTTPException(status_code=500, detail="Could not delete the certificate file.") from error
+
+    private_key_deleted = False
+    private_key_error = False
+    if private_key_present:
+        try:
+            private_key_path.unlink()
+            private_key_deleted = True
+        except OSError:
+            private_key_error = True
+            logger.exception("Certificate was deleted but matching private key could not be removed: %s", private_key_path)
+
+    append_jsonl(AUDIT_FILE, {
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "event": "CERTIFICATE_DELETED",
+        "certificate": request.certificate,
+        "path": request.path,
+        "serial_number": matches[0].get("serial_number"),
+        "private_key_present": private_key_present,
+        "private_key_deleted": private_key_deleted,
+        "private_key_delete_failed": private_key_error,
+        "actor": "local_operator",
+    })
+
+    plan = load_json(PLAN_FILE, {"remediation_items": []})
+    plan["remediation_items"] = [
+        item for item in plan.get("remediation_items", [])
+        if item.get("path") != request.path
+    ]
+    temporary_plan = PLAN_FILE.with_suffix(".tmp")
+    temporary_plan.write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
+    os.replace(temporary_plan, PLAN_FILE)
+
+    try:
+        run_script("agents/scanner/scanner.py")
+        run_script("agents/risk-analyst/risk_analyst.py")
+        persist_scan_if_configured(
+            load_json(SCAN_FILE, {"certificates": [], "summary": {}}),
+            load_json(RISK_FILE, {}),
+        )
+        try:
+            run_script("agents/responder/responder.py")
+        except Exception:
+            logger.exception("Certificate deleted; responder plan could not be refreshed")
+    except Exception:
+        logger.exception("Certificate deleted; scan reports could not be refreshed")
+
+    result = dashboard_data()
+    if private_key_error:
+        result["message"] = f"Deleted {request.certificate}, but its matching private key could not be deleted. Check file permissions."
+    elif private_key_deleted:
+        result["message"] = f"Deleted {request.certificate} and its matching private key."
+    else:
+        result["message"] = f"Deleted {request.certificate}; no matching private key was present."
+    return result
+
+
 @app.get("/api/certificates/{certificate_name}/status")
 def certificate_status(certificate_name: str):
     inventory = dashboard_data()["scan"].get("certificates", [])
@@ -205,17 +327,6 @@ def certificate_status(certificate_name: str):
 
 @app.post("/api/explain")
 def explain_certificate(request: ExplainRequest):
-    provider = os.getenv("LLM_PROVIDER", "gemini").strip().lower()
-    if provider not in ("gemini", "openrouter"):
-        raise HTTPException(status_code=500, detail="LLM_PROVIDER must be 'gemini' or 'openrouter'.")
-    api_key_name = "GEMINI_API_KEY" if provider == "gemini" else "OPENROUTER_API_KEY"
-    api_key = os.getenv(api_key_name, "").strip()
-    if not api_key:
-        raise HTTPException(
-            status_code=503,
-            detail=f"{provider.title()} is not configured. Add {api_key_name} to the project .env file and restart the backend.",
-        )
-
     inventory = load_json(SCAN_FILE, {"certificates": []}).get("certificates", [])
     certificate = next(
         (item for item in inventory if item.get("certificate") == request.certificate),
@@ -223,6 +334,17 @@ def explain_certificate(request: ExplainRequest):
     )
     if certificate is None:
         raise HTTPException(status_code=404, detail="Certificate is not in the latest scan. Run a scan, then try again.")
+
+    fallback = scanner_explanation(request.certificate, certificate.get("findings", []))
+    provider = os.getenv("LLM_PROVIDER", "gemini").strip().lower()
+    if provider not in ("gemini", "openrouter"):
+        logger.warning("Unknown explanation provider %r; using scanner findings", provider)
+        return fallback
+    api_key_name = "GEMINI_API_KEY" if provider == "gemini" else "OPENROUTER_API_KEY"
+    api_key = os.getenv(api_key_name, "").strip()
+    if not api_key:
+        logger.info("%s is not configured; using scanner findings for explanation", provider)
+        return fallback
 
     evidence = {
         "certificate": certificate.get("certificate"),
@@ -280,59 +402,56 @@ def explain_certificate(request: ExplainRequest):
         provider_message = provider_message.strip()[:600]
         if provider_message:
             logger.error("%s explanation request failed with HTTP %s: %s", provider, error.code, provider_message)
-            detail = f"{provider.title()} returned HTTP {error.code}: {provider_message}"
         else:
             logger.error("%s explanation request failed with HTTP %s", provider, error.code)
-            detail = f"{provider.title()} returned HTTP {error.code}. Check the API key, model setting, and request quota."
-        raise HTTPException(status_code=502, detail=detail) from error
+        return fallback
     except (urllib.error.URLError, TimeoutError) as error:
         logger.exception("Could not reach %s for certificate explanation", provider)
-        raise HTTPException(status_code=502, detail=f"Could not reach {provider.title()}. Check the internet connection and try again.") from error
+        return fallback
     except (json.JSONDecodeError, UnicodeDecodeError) as error:
         logger.exception("%s returned an unreadable response", provider)
-        raise HTTPException(status_code=502, detail=f"{provider.title()} returned an unreadable response. Please try again.") from error
+        return fallback
     except Exception as error:
         logger.exception("Unexpected %s explanation failure", provider)
-        raise HTTPException(
-            status_code=502,
-            detail=f"{provider.title()} request failed internally ({type(error).__name__}). Check the backend window for details.",
-        ) from error
+        return fallback
+
+    if not isinstance(result, dict):
+        logger.warning("%s returned an unexpected response format; using scanner findings", provider)
+        return fallback
 
     if provider == "openrouter":
         choices = result.get("choices", [])
-        message = choices[0].get("message", {}) if choices else {}
+        message = choices[0].get("message", {}) if choices and isinstance(choices[0], dict) else {}
+        if not isinstance(message, dict):
+            message = {}
         content = message.get("content", "")
         if isinstance(content, list):
-            explanation = "\n".join(part.get("text", "") for part in content if isinstance(part, dict))
+            explanation = "\n".join(
+                part.get("text", "")
+                for part in content
+                if isinstance(part, dict) and isinstance(part.get("text", ""), str)
+            )
         else:
             explanation = content or message.get("refusal", "")
     else:
         candidates = result.get("candidates", [])
-        parts = candidates[0].get("content", {}).get("parts", []) if candidates else []
-        explanation = "\n".join(part.get("text", "") for part in parts if isinstance(part, dict))
+        candidate = candidates[0] if candidates and isinstance(candidates[0], dict) else {}
+        content = candidate.get("content", {})
+        parts = content.get("parts", []) if isinstance(content, dict) else []
+        explanation = "\n".join(
+            part.get("text", "")
+            for part in parts
+            if isinstance(part, dict) and isinstance(part.get("text", ""), str)
+        )
     explanation = explanation.strip() if isinstance(explanation, str) else ""
-    explanation_source = provider
     if not explanation:
-        findings = certificate.get("findings", [])
-        if findings:
-            lines = [f"{request.certificate} was flagged for {len(findings)} issue(s):"]
-            for finding in findings:
-                lines.append(
-                    f"\n• {finding.get('severity', 'UNRATED')}: {finding.get('title', finding.get('code', 'Scanner finding'))}"
-                    f"\n  Why: {finding.get('description', 'The scanner rule matched this certificate.')}"
-                    f"\n  Evidence: {finding.get('evidence', 'See the latest scan report.')}"
-                    f"\n  Suggested next step: {finding.get('recommendation', 'Review this certificate before taking action.')}"
-                )
-            explanation = "\n".join(lines)
-        else:
-            explanation = f"The latest scan did not flag {request.certificate}; it has no recorded scanner findings. This scan does not verify certificate-chain trust, revocation, or deployment."
-        explanation_source = "scanner-fallback"
+        return fallback
     return {
         "certificate": request.certificate,
         "explanation": explanation,
         "provider": provider,
         "model": result.get("model", model),
-        "source": explanation_source,
+        "source": provider,
     }
 
 

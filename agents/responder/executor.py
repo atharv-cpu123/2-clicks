@@ -10,9 +10,10 @@ from cryptography.x509.oid import ExtensionOID
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
-CERT_DIR = (
-    PROJECT_ROOT / "sandbox" / "certificates"
-).resolve()
+CERT_DIRS = tuple(
+    (PROJECT_ROOT / category).resolve()
+    for category in ("valid", "expired", "expiring-soon", "self-signed", "weak")
+) + ((PROJECT_ROOT / "sandbox" / "certificates" / "remediation-tests").resolve(),)
 
 PLAN_FILE = (
     PROJECT_ROOT
@@ -30,8 +31,8 @@ AUDIT_LOG = (
     / "audit_log.jsonl"
 )
 
-ROOT_CA_FILE = PROJECT_ROOT / "sandbox" / "ca" / "certs" / "root_ca.crt"
-INTERMEDIATE_CA_FILE = PROJECT_ROOT / "sandbox" / "ca" / "certs" / "intermediate_ca.crt"
+ROOT_CA_FILE = PROJECT_ROOT / "ca" / "certs" / "root_ca.crt"
+INTERMEDIATE_CA_FILE = PROJECT_ROOT / "ca" / "certs" / "intermediate_ca.crt"
 
 
 def load_certificate(path):
@@ -72,7 +73,7 @@ def validate_path(item):
 
     path = (PROJECT_ROOT / relative_path).resolve()
 
-    if not path.is_relative_to(CERT_DIR):
+    if not any(path.is_relative_to(root) for root in CERT_DIRS):
         raise ValueError("Certificate is outside the sandbox.")
 
     if not path.is_file():

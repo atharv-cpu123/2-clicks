@@ -13,7 +13,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 
 # Project directories
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-CERT_DIR = os.path.join(BASE_DIR, "sandbox", "certificates")
+CERT_DIR = BASE_DIR
 
 CATEGORIES = [
     "valid",
@@ -23,8 +23,8 @@ CATEGORIES = [
     "weak"
 ]
 
-CA_CONTAINER = "pki-local-ca"
 CA_PROVISIONER = "admin@pki.local"
+# This path is inside the Smallstep container, so it is POSIX on every host OS.
 CA_PASSWORD_FILE = "/home/step/secrets/password"
 
 
@@ -37,9 +37,10 @@ def check_dependencies():
         raise RuntimeError("Docker is not available or Docker Desktop is not running.")
 
     subprocess.run(
-        ["docker", "exec", CA_CONTAINER, "step", "version"],
+        ["docker", "compose", "exec", "-T", "step-ca", "step", "version"],
         capture_output=True,
-        check=True
+        check=True,
+        cwd=BASE_DIR,
     )
 
     print("Smallstep CA container is accessible.")
@@ -133,7 +134,7 @@ def generate_ca_certificate(name, category, not_after):
     )
 
     command = [
-        "docker", "exec", CA_CONTAINER,
+        "docker", "compose", "exec", "-T", "step-ca",
         "step", "ca", "certificate",
         f"{name}.pki.local",
         f"/certificates/{category}/{name}.crt",
@@ -146,7 +147,7 @@ def generate_ca_certificate(name, category, not_after):
     ]
 
     try:
-        subprocess.run(command, check=True)
+        subprocess.run(command, check=True, cwd=BASE_DIR)
 
         if os.path.exists(key_path):
             os.chmod(key_path, 0o600)

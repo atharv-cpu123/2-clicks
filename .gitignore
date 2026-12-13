@@ -1,12 +1,23 @@
 .env
+.env.*
+!.env.example
 *.key
 *.pem
-sandbox/ca/secrets/
-sandbox/ca/init-password.txt
+ca/
+secrets/
+init-password.txt
 .DS_Store
 __pycache__/
 *.pyc
-sandbox/ca/
+.venv/
+db/
+backend/logs/
+agents/scanner/reports/*.json
+agents/risk-analyst/reports/*.json
+agents/responder/reports/*.json
+agents/responder/reports/*.jsonl
+agents/responder/reports/*.bak
+auto-remediation-backups/
 
 # Temporary backups
 *.backup

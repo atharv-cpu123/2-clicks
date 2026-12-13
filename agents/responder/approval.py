@@ -6,7 +6,10 @@ from pathlib import Path
 from datetime import datetime, timezone
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-CERT_DIR = (PROJECT_ROOT / "sandbox" / "certificates").resolve()
+CERT_DIRS = tuple(
+    (PROJECT_ROOT / category).resolve()
+    for category in ("valid", "expired", "expiring-soon", "self-signed", "weak")
+) + ((PROJECT_ROOT / "sandbox" / "certificates" / "remediation-tests").resolve(),)
 
 REPORT_DIR = PROJECT_ROOT / "agents" / "responder" / "reports"
 PLAN_FILE = REPORT_DIR / "remediation_plan.json"
@@ -60,7 +63,7 @@ def write_audit_record(record):
 def validate_certificate_path(item):
     certificate_path = (PROJECT_ROOT / item["path"]).resolve()
 
-    if not certificate_path.is_relative_to(CERT_DIR):
+    if not any(certificate_path.is_relative_to(root) for root in CERT_DIRS):
         raise ValueError("Certificate path is outside the sandbox.")
 
     if not certificate_path.is_file():

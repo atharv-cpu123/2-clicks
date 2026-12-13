@@ -9,9 +9,12 @@ from cryptography import x509
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
-CERT_ROOT = (PROJECT_ROOT / "sandbox" / "certificates").resolve()
+CERT_ROOTS = tuple(
+    (PROJECT_ROOT / category).resolve()
+    for category in ("valid", "expired", "expiring-soon", "self-signed", "weak")
+) + ((PROJECT_ROOT / "sandbox" / "certificates" / "remediation-tests").resolve(),)
 
-CA_CERTIFICATE = PROJECT_ROOT / "sandbox" / "ca" / "certs" / "intermediate_ca.crt"
+CA_CERTIFICATE = PROJECT_ROOT / "ca" / "certs" / "intermediate_ca.crt"
 
 RISK_REPORT = (
     PROJECT_ROOT
@@ -51,7 +54,7 @@ def load_local_ca():
 def inspect_certificate(path, local_ca):
     certificate_path = (PROJECT_ROOT / path).resolve()
 
-    if not certificate_path.is_relative_to(CERT_ROOT):
+    if not any(certificate_path.is_relative_to(root) for root in CERT_ROOTS):
         raise ValueError("Certificate path is outside the sandbox.")
 
     if not certificate_path.is_file():

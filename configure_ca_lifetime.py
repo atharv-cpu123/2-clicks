@@ -1,16 +1,16 @@
-"""Set the local sandbox CA limit needed for eight-day replacements."""
+"""Set the local CA limit needed for eight-day replacements."""
 import json
 import os
 from pathlib import Path
 
 
-ROOT = Path(__file__).resolve().parents[1]
-CONFIG = ROOT / "sandbox" / "ca" / "config" / "ca.json"
+ROOT = Path(__file__).resolve().parent
+CONFIG = ROOT / "ca" / "config" / "ca.json"
 
 
 def main():
     if not CONFIG.is_file():
-        raise SystemExit("CA config not found. Start the sandbox CA once, then rerun this script.")
+        raise SystemExit("CA config not found. Start the local CA once, then rerun this script.")
     config = json.loads(CONFIG.read_text(encoding="utf-8"))
     authority = config.setdefault("authority", {})
     claims = authority.setdefault("claims", {})
@@ -27,7 +27,7 @@ def main():
     temp.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
     os.replace(temp, CONFIG)
     print("Configured the local CA and admin provisioner maximum lifetime to 240h (10 days).")
-    print("Restart pki-local-ca before issuing an eight-day replacement.")
+    print("Restart the step-ca Compose service before issuing replacements.")
 
 
 if __name__ == "__main__":

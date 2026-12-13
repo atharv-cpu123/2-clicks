@@ -41,7 +41,6 @@ STATE_FILE = (
     PROJECT_ROOT / "agents/responder/reports/remediation_execution_state.json"
 )
 
-CA_CONTAINER = "pki-local-ca"
 CA_URL = "https://localhost:9000"
 CA_ROOT = "/home/step/certs/root_ca.crt"
 CA_PASSWORD = "/home/step/secrets/password"
@@ -128,6 +127,7 @@ def run_command(command):
         capture_output=True,
         text=True,
         check=False,
+        cwd=PROJECT_ROOT,
     )
 
     if result.returncode != 0:
@@ -293,7 +293,7 @@ def validate_original_certificate():
         raise RuntimeError("Original key is weaker than RSA-2048.")
 
     run_command([
-        "docker", "exec", CA_CONTAINER,
+        "docker", "compose", "exec", "-T", "step-ca",
         "step", "certificate", "verify",
         f"{CONTAINER_CERT_DIR}/{TEST_CERTIFICATE}",
         "--roots", CA_ROOT,
@@ -312,7 +312,7 @@ def revoke_original_certificate(cert):
     # Step CLI should infer the serial from the certificate and must not
     # try to generate a provisioner token.
     response = run_command([
-        "docker", "exec", CA_CONTAINER,
+        "docker", "compose", "exec", "-T", "step-ca",
         "step", "ca", "revoke",
         "--cert", f"{CONTAINER_CERT_DIR}/{TEST_CERTIFICATE}",
         "--key", f"{CONTAINER_CERT_DIR}/remediation-test.key",
@@ -340,7 +340,7 @@ def verify_revocation():
     """
 
     health = run_command([
-        "docker", "exec", CA_CONTAINER,
+        "docker", "compose", "exec", "-T", "step-ca",
         "step", "ca", "health",
         "--ca-url", CA_URL,
         "--root", CA_ROOT,
@@ -350,7 +350,7 @@ def verify_revocation():
     container_probe = f"/tmp/{probe_name}"
 
     command = [
-        "docker", "exec", CA_CONTAINER,
+        "docker", "compose", "exec", "-T", "step-ca",
         "step", "ca", "renew",
         f"{CONTAINER_CERT_DIR}/{TEST_CERTIFICATE}",
         f"{CONTAINER_CERT_DIR}/remediation-test.key",
@@ -364,6 +364,7 @@ def verify_revocation():
         capture_output=True,
         text=True,
         check=False,
+        cwd=PROJECT_ROOT,
     )
 
     output = (result.stdout + "\\n" + result.stderr).strip()
@@ -515,12 +516,13 @@ def verify_revocation():
     finally:
         subprocess.run(
             [
-                "docker", "exec", CA_CONTAINER,
+                "docker", "compose", "exec", "-T", "step-ca",
                 "rm", "-f", container_probe,
             ],
             capture_output=True,
             text=True,
             check=False,
+            cwd=PROJECT_ROOT,
         )
 
 
@@ -606,7 +608,7 @@ def issue_replacement():
     )
 
     run_command([
-        "docker", "exec", CA_CONTAINER,
+        "docker", "compose", "exec", "-T", "step-ca",
         "sh", "-c", command,
     ])
 
@@ -675,7 +677,7 @@ def verify_replacement(original):
         raise RuntimeError("Expected hostname is missing from replacement SAN.")
 
     run_command([
-        "docker", "exec", CA_CONTAINER,
+        "docker", "compose", "exec", "-T", "step-ca",
         "step", "certificate", "verify",
         f"{CONTAINER_CERT_DIR}/remediation-replacement.crt",
         "--roots", CA_ROOT,

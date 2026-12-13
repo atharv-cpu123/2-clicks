@@ -11,7 +11,10 @@ from cryptography.hazmat.primitives.asymmetric import rsa, ec, dsa
 
 # Project paths
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-CERTIFICATE_DIR = PROJECT_ROOT / "sandbox" / "certificates"
+CERTIFICATE_DIRS = tuple(
+    PROJECT_ROOT / category
+    for category in ("valid", "expired", "expiring-soon", "self-signed", "weak")
+)
 REPORT_DIR = Path(__file__).resolve().parent / "reports"
 REPORT_FILE = REPORT_DIR / "scan_report.json"
 
@@ -202,15 +205,44 @@ def inspect_certificate(cert_path, now):
 def main():
     print("\n========== PKI SECURITY SCANNER ==========\n")
 
-    if not CERTIFICATE_DIR.exists():
+    if not any(directory.exists() for directory in CERTIFICATE_DIRS):
         raise FileNotFoundError(
-            f"Certificate directory not found: {CERTIFICATE_DIR}"
+            "No certificate profile folders found. Expected one or more of: "
+            + ", ".join(str(path) for path in CERTIFICATE_DIRS)
         )
 
-    certificate_files = sorted(CERTIFICATE_DIR.rglob("*.crt"))
+    certificate_files = sorted(
+        certificate
+        for directory in CERTIFICATE_DIRS
+        if directory.exists()
+        for certificate in directory.rglob("*.crt")
+    )
 
     if not certificate_files:
         print("No certificates found.")
+        now = datetime.now(timezone.utc)
+        report = {
+            "scan_id": now.strftime("PKI-%Y%m%d-%H%M%S"),
+            "scanned_at": now.isoformat(),
+            "certificates_scanned": 0,
+            "scan_errors_count": 0,
+            "policy": {
+                "expiring_soon_days": EXPIRING_SOON_DAYS,
+                "maximum_validity_days": MAX_VALIDITY_DAYS,
+                "minimum_rsa_key_size": 2048,
+            },
+            "summary": {
+                "total_findings": 0,
+                "critical": 0,
+                "high": 0,
+                "medium": 0,
+                "low": 0,
+            },
+            "certificates": [],
+            "scan_errors": [],
+        }
+        REPORT_DIR.mkdir(parents=True, exist_ok=True)
+        REPORT_FILE.write_text(json.dumps(report, indent=4), encoding="utf-8")
         return
 
     now = datetime.now(timezone.utc)
